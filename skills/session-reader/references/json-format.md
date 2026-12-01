@@ -14,7 +14,7 @@ subagent. The normalized `events` are always complete.
 | `metadata` | Agent-specific details such as model, working directory and git branch |
 | `events` | The normalized timeline, in chronological order (see below) |
 | `raw` | Original records as the agent stored them; the shape depends on the agent |
-| `subagents` | Claude Code only: subagent sessions, each with its own `events` |
+| `subagents` | Claude Code and Pi: subagent sessions, each with its own `events` |
 | `raw_tables` | Antigravity only: additional per-generation records |
 
 ## Events
@@ -27,10 +27,14 @@ Every event has `type`, `timestamp`, and `raw_index` (its position in `raw`).
 | `thinking` | `text`. It is empty, with `encrypted: true`, when the agent stored only encrypted reasoning. |
 | `tool_call` | `name`, `call_id`, `input` |
 | `tool_result` | `call_id`, `name`, `output`, and `is_error`, `error`, `status` when known |
-| `execution` | Codex only: a command or patch that actually ran, with `command`, `cwd`, `exit_code`, `output` |
-| `event` | `subtype` (for example `error`, `api_error`, `compact_summary`, `task_complete`, `turn_aborted`, `checkpoint`, `system_message`, `idle`), plus `text` and/or `data` |
+| `execution` | Codex: a command or patch that actually ran, with `command`, `cwd`, `exit_code`, `output`. Pi: a `!` command the user ran (`name: "user_shell"`). |
+| `event` | `subtype` (for example `error`, `api_error`, `compact_summary`, `compaction`, `branch_summary`, `task_complete`, `turn_aborted`, `aborted`, `checkpoint`, `system_message`, `model_change`, `idle`), plus `text` and/or `data` |
 
 A `tool_call` and its `tool_result` share the same `call_id`.
+
+Pi events also carry `entry_id`, the id of the session entry they come from (`label` and `context_edit` events
+refer to entries by this id). Pi sessions are trees: events with `off_branch: true` belong to a branch that was
+left with `/tree` and are not part of the active conversation.
 
 ## Where shell commands appear
 
@@ -40,6 +44,7 @@ A `tool_call` and its `tool_result` share the same `call_id`.
 | Codex | `execution` events. The model's `tool_call` may be a wrapper script (`exec`) that runs several commands. |
 | OpenCode | `tool_call` with `name` `shell` or `bash`; the command is `input.command` |
 | Antigravity | `tool_call` with `name: "run_command"`; the command is `input.CommandLine` |
+| Pi | `tool_call` with `name: "bash"`; the command is `input.command`. Commands the user ran with `!` are `execution` events. |
 
 ## Queries
 

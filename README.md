@@ -1,6 +1,6 @@
 # session-reader
 
-Let your coding agent read your past sessions with **Claude Code, Codex, OpenCode and Antigravity (agy)**.
+Let your coding agent read your past sessions with **Claude Code, Codex, OpenCode, Antigravity (agy) and Pi**.
 You can pick up where another agent left off, review what was decided, or find out what actually ran.
 
 <p align="center">
@@ -16,6 +16,7 @@ Other things you can ask:
 > Check whether my last Claude session missed any of my requirements.
 > Which commands did Claude run in the previous session?
 > Continue the work from session 3f2a9c1e.
+> Pick up where my last Pi session left off.
 ```
 
 session-reader is an [Agent Skill](https://agentskills.io). Once it is installed, just ask in plain language:
@@ -23,7 +24,7 @@ your agent finds the right session and reads it. It can then summarize, compare 
 
 ## Features
 
-- **Works across agents.** Codex can read your Claude Code sessions, Claude Code can read Antigravity
+- **Works across agents.** Codex can read your Claude Code sessions, Claude Code can read Antigravity or Pi
   sessions, and so on.
 - **Finds the session you mean.** It can locate a session by agent, by ID or ID prefix, by date, or by the
   project you are in. Your current session is skipped, so "the last session" means the previous one.
@@ -43,10 +44,10 @@ Pick one method.
 npx skills add haowang02/session-reader
 ```
 
-You will be asked which agents to install it for. To install for all four agents at once, without prompts:
+You will be asked which agents to install it for. To install for all five agents at once, without prompts:
 
 ```bash
-npx skills add haowang02/session-reader -g -y -a claude-code -a codex -a opencode -a antigravity
+npx skills add haowang02/session-reader -g -y -a claude-code -a codex -a opencode -a antigravity -a pi
 ```
 
 ### Option 2: Claude Code plugin
@@ -75,8 +76,8 @@ for d in ~/.claude/skills ~/.agents/skills ~/.gemini/config/skills; do
 done
 ```
 
-This makes the skill available to Claude Code (`~/.claude/skills`), Codex and OpenCode (`~/.agents/skills`),
-and Antigravity (`~/.gemini/config/skills`).
+This makes the skill available to Claude Code (`~/.claude/skills`), Codex, OpenCode and Pi
+(`~/.agents/skills`), and Antigravity (`~/.gemini/config/skills`).
 
 After installing, start a new session (or reload skills) so your agent picks it up.
 
@@ -100,6 +101,7 @@ Just ask your agent. Some examples:
 | "Why did the last AGY run fail? Include the intermediate steps" | An analysis based on the full record: reasoning, commands, errors |
 | "Export session 3f2a9c1e as JSON to `session.json`" | The complete session saved to a file |
 | "Continue the work from my last Antigravity session" | A recap of the goal, decisions and open items, then the work continues |
+| "What did Pi run in the session where we set up the server?" | The matching Pi session found by topic, then its commands and results |
 
 If your request doesn't pin down a single session, the agent lists the candidates and picks the best match, or
 asks you.
@@ -143,10 +145,12 @@ a chat. The skill tells the agent to quote only what it needs.
   latest AGY session" from inside agy, it may return the current one.
 - **Reasoning:** reasoning that an agent stores encrypted, as Codex and Claude often do, cannot be shown. Only
   readable summaries appear.
+- **Pi branches:** a Pi session can hold several branches (`/tree`). The conversation view shows the active
+  branch; the full record includes the others, marked as inactive.
 - **Not supported:** the older Go-based `opencode-ai/opencode` (now Crush) and conversation files from early
   Antigravity IDE versions.
 
-Tested against real sessions from Claude Code 2.1, Codex 0.170, OpenCode 2.3 and Antigravity CLI 1.5.
+Tested against real sessions from Claude Code 2.1, Codex 0.170, OpenCode 2.3, Antigravity CLI 1.5 and Pi 1.7.
 Older storage formats of Codex and OpenCode are supported as well. The test suite runs on macOS and Linux.
 
 ## Contributing

@@ -1,4 +1,4 @@
-"""Tests for skills/session-reader/scripts/session_reader.py against synthetic stores of all four agents.
+"""Tests for skills/session-reader/scripts/session_reader.py against synthetic stores of all five agents.
 
 Run:  python3 -m unittest discover -s tests -v      (or: python3 -m pytest tests)
 """
@@ -27,7 +27,8 @@ sys.modules["session_reader"] = sr  # dataclasses resolve annotations through sy
 _spec.loader.exec_module(sr)
 
 ENV_KEYS = ("HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_DATA_HOME", "CLAUDE_CODE_SESSION_ID",
-            "CODEX_THREAD_ID", "CODEX_SESSION_ID", "OPENCODE_SESSION_ID")
+            "CODEX_THREAD_ID", "CODEX_SESSION_ID", "OPENCODE_SESSION_ID", "PI_SESSION_ID", "PI_CODING_AGENT_DIR",
+            "PI_CODING_AGENT_SESSION_DIR")
 
 CC_MAIN = "11111111-1111-4111-8111-111111111111"
 CC_OLD = "22222222-2222-4222-8222-222222222222"
@@ -44,6 +45,12 @@ OC_JSON = "ses_jsondddddddddddddddddddddd"
 AG_MAIN = "aaaaaaaa-0000-4000-8000-000000000001"
 AG_CHILD = "aaaaaaaa-0000-4000-8000-000000000002"
 AG_ZERO = "aaaaaaaa-0000-4000-8000-000000000003"
+PI_MAIN = "01a20000-0000-7000-8000-000000000001"
+PI_FORK = "01a20000-0000-7000-8000-000000000002"
+PI_SUB = "01a20000-0000-7000-8000-000000000003"
+PI_V1 = "01a20000-0000-7000-8000-000000000004"
+PI_EMPTY = "01a20000-0000-7000-8000-000000000005"
+PI_CUSTOM = "01a20000-0000-7000-8000-000000000006"
 
 
 def epoch(s: str) -> float:
@@ -434,6 +441,109 @@ def build_agy(home: Path, proj: Path):
     con.close()
 
 
+def pi_dir_name(cwd: Path) -> str:
+    return "--" + str(cwd).lstrip("/").replace("/", "-") + "--"
+
+
+def pi_session(sid: str, start: str, cwd: Path, entries, version=3, parent_session=None) -> list:
+    """Header plus entries; plain dicts become messages, and ids/parents chain unless given."""
+    hdr = {"type": "session", "id": sid, "timestamp": iso(start), "cwd": str(cwd)}
+    if version:
+        hdr["version"] = version
+    if parent_session:
+        hdr["parentSession"] = str(parent_session)
+    out, prev = [hdr], None
+    for e in entries:
+        e = dict(e)
+        if version and version >= 2:
+            e.setdefault("id", f"e{len(out):07x}")
+            e.setdefault("parentId", prev)
+            prev = e["id"]
+        out.append(e)
+    return out
+
+
+def pi_msg(ts: str, role: str, content=None, **kw) -> dict:
+    m = {"role": role, "timestamp": int(epoch(ts) * 1000)}
+    if content is not None:
+        m["content"] = content
+    m.update(kw)
+    return {"type": "message", "timestamp": iso(ts), "message": m}
+
+
+def build_pi(home: Path, proj: Path, other: Path, custom: Path, custom_proj: Path) -> Path:
+    root = home / ".pi" / "agent" / "sessions"
+    asst = {"api": "anthropic-messages", "provider": "prov", "model": "pi-model", "usage": {"totalTokens": 1}}
+    main = pi_session(PI_MAIN, "2026-11-14 07:59:59", proj, [
+        {"type": "model_change", "timestamp": iso("2026-11-14 07:59:59"), "provider": "prov", "modelId": "pi-model"},
+        {"type": "thinking_level_change", "timestamp": iso("2026-11-14 07:59:59"), "thinkingLevel": "high"},
+        {"type": "custom", "timestamp": iso("2026-11-14 07:59:59"), "customType": "ext", "data": {"phase": "idle"}},
+        pi_msg("2026-11-14 08:00:00", "system", "", sections={"preamble": "PI-SYSTEM-PROMPT", "cwd": str(proj)},
+               toolsAdded=[{"name": "bash", "description": "run", "parameters": {}}]),
+        pi_msg("2026-11-14 08:00:00", "user", [{"type": "text", "text": "Pi question"},
+                                               {"type": "image", "data": "iVBOR", "mimeType": "image/png"}]),
+        {"type": "session_info", "timestamp": iso("2026-11-14 08:00:01"), "name": "Pi Title"},
+        pi_msg("2026-11-14 08:00:02", "assistant", [
+            {"type": "thinking", "thinking": "PI-THINKING", "thinkingSignature": "sig"},
+            {"type": "text", "text": "Let me look."},
+            {"type": "toolCall", "id": "call_1", "name": "bash", "arguments": {"command": "ls -la"}}],
+            stopReason="toolUse", **asst),
+        pi_msg("2026-11-14 08:00:03", "toolResult", [{"type": "text", "text": "PI-TOOL-OUT"}], toolCallId="call_1",
+               toolName="bash", isError=False, details={"exitCode": 0}),
+        dict(pi_msg("2026-11-14 08:00:04", "assistant", [{"type": "text", "text": "Pi answer."}],
+                    stopReason="stop", **asst), id="answer"),
+        # a branch left via /tree: inactive, summarized by the branch_summary below
+        dict(pi_msg("2026-11-14 08:01:00", "user", "ABANDONED-QUESTION"), id="gone-q", parentId="answer"),
+        dict(pi_msg("2026-11-14 08:01:01", "assistant", [{"type": "text", "text": "ABANDONED-ANSWER"}],
+                    stopReason="stop", **asst), id="gone-a", parentId="gone-q"),
+        {"type": "branch_summary", "timestamp": iso("2026-11-14 08:02:00"), "id": "summary", "parentId": "answer",
+         "fromId": "gone-a", "summary": "BRANCH-SUMMARY"},
+        pi_msg("2026-11-14 08:02:01", "user", '<skill name="pdf" location="/s/pdf/SKILL.md">\nReferences are '
+               'relative to /s/pdf.\n\nSKILL-BODY\n</skill>\n\nextract report.pdf'),
+        pi_msg("2026-11-14 08:02:02", "assistant", [], stopReason="error", errorMessage="PI-API-ERROR", **asst),
+        pi_msg("2026-11-14 08:03:00", "bashExecution", command="git status", output="PI-BASH-OUT", exitCode=0,
+               cancelled=False, truncated=False),
+        {"type": "compaction", "timestamp": iso("2026-11-14 08:04:00"), "summary": "PI-COMPACTION",
+         "firstKeptEntryId": "summary", "tokensBefore": 1000},
+        {"type": "custom_message", "timestamp": iso("2026-11-14 08:04:01"), "customType": "ext",
+         "content": "PI-CUSTOM-MSG", "display": True},
+        pi_msg("2026-11-14 08:04:02", "assistant", [{"type": "thinking", "thinking": "", "redacted": True,
+                                                     "thinkingSignature": "enc"},
+                                                    {"type": "text", "text": "Final pi answer."}],
+               stopReason="stop", **asst),
+        {"type": "label", "timestamp": iso("2026-11-14 08:05:00"), "targetId": "answer", "label": "checkpoint"},
+    ])
+    main_file = root / pi_dir_name(proj) / f"2026-11-14T07-59-59-000Z_{PI_MAIN}.jsonl"
+    write_jsonl(main_file, main, "2026-11-14 08:05:00")
+    sub = pi_session(PI_SUB, "2026-11-14 08:00:10", proj, [
+        {"type": "session_info", "timestamp": iso("2026-11-14 08:00:10"), "name": "subagent-run"},
+        pi_msg("2026-11-14 08:00:11", "user", [{"type": "text", "text": "PI-SUB-TASK"}]),
+        pi_msg("2026-11-14 08:00:12", "assistant", [{"type": "text", "text": "PI-SUB-RESULT"}], stopReason="stop", **asst),
+    ], parent_session=main_file)
+    write_jsonl(main_file.with_suffix("") / "run-1" / "run-0" / "session.jsonl", sub, "2026-11-14 08:00:12")
+    # pi-subagents also keeps JSON-mode transcripts, which start with a session header too
+    write_jsonl(main_file.parent / "subagent-artifacts" / "run-1_transcript.jsonl",
+                [sub[0], {"type": "agent_start"}], "2026-11-14 08:00:12")
+    fork = pi_session(PI_FORK, "2026-11-13 08:00:00", other, [
+        pi_msg("2026-11-13 08:00:01", "user", "pi fork question"),
+        pi_msg("2026-11-13 08:00:02", "assistant", [{"type": "text", "text": "pi fork answer"}], stopReason="stop", **asst),
+    ], parent_session=main_file)
+    write_jsonl(root / pi_dir_name(other) / f"2026-11-13T08-00-00-000Z_{PI_FORK}.jsonl", fork, "2026-11-13 08:00:02")
+    v1 = pi_session(PI_V1, "2026-11-05 08:00:00", proj, [
+        pi_msg("2026-11-05 08:00:01", "user", "v1 pi question"),
+        pi_msg("2026-11-05 08:00:02", "assistant", [{"type": "text", "text": "v1 pi answer"}], stopReason="stop", **asst),
+    ], version=None)
+    write_jsonl(root / pi_dir_name(proj) / f"2026-11-05T08-00-00-000Z_{PI_V1}.jsonl", v1, "2026-11-05 08:00:02")
+    empty = pi_session(PI_EMPTY, "2026-11-18 13:00:00", proj, [
+        {"type": "model_change", "timestamp": iso("2026-11-18 13:00:00"), "provider": "prov", "modelId": "pi-model"}])
+    write_jsonl(root / pi_dir_name(proj) / f"2026-11-18T13-00-00-000Z_{PI_EMPTY}.jsonl", empty, "2026-11-18 13:00:00")
+    # a session directory configured in settings.json is flat (no --cwd-- subdirectories)
+    write_jsonl(custom / f"2026-11-02T08-00-00-000Z_{PI_CUSTOM}.jsonl", pi_session(PI_CUSTOM, "2026-11-02 08:00:00",
+                custom_proj, [pi_msg("2026-11-02 08:00:01", "user", "custom dir question")]), "2026-11-02 08:00:01")
+    (root.parent / "settings.json").write_text(json.dumps({"sessionDir": str(custom), "defaultModel": "pi-model"}))
+    return main_file
+
+
 class SessionReaderTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -441,12 +551,14 @@ class SessionReaderTest(unittest.TestCase):
         cls.home = cls.tmp / "home"
         cls.proj = cls.tmp / "work" / "proj"
         cls.other = cls.tmp / "work" / "other"
-        for d in (cls.home, cls.proj / "sub", cls.other):
+        cls.custom_proj = cls.tmp / "work" / "custom"
+        for d in (cls.home, cls.proj / "sub", cls.other, cls.custom_proj):
             d.mkdir(parents=True)
         build_claude(cls.home, cls.proj, cls.other)
         cls.zst_path = build_codex(cls.home, cls.proj)
         build_opencode(cls.home, cls.proj, cls.other)
         build_agy(cls.home, cls.proj)
+        cls.pi_main_file = build_pi(cls.home, cls.proj, cls.other, cls.tmp / "pi-sessions", cls.custom_proj)
         cls.zstd_ok = _zstd_compress(b"x") is not None
 
     @classmethod
@@ -491,20 +603,22 @@ class SessionReaderTest(unittest.TestCase):
     def test_list_covers_all_agents_and_hides_children_and_empty(self):
         doc = self.js("--list", "--limit", "0")
         ids = [s["id"] for s in doc]
-        for sid in (CC_MAIN, CC_OLD, CX_NEW, CX_LEGACY, CX_BARE, OC_V2, OC_V1, OC_JSON, AG_MAIN, AG_ZERO):
+        for sid in (CC_MAIN, CC_OLD, CX_NEW, CX_LEGACY, CX_BARE, OC_V2, OC_V1, OC_JSON, AG_MAIN, AG_ZERO,
+                    PI_MAIN, PI_FORK, PI_V1, PI_CUSTOM):
             self.assertIn(sid, ids)
-        for sid in (CC_EMPTY, CX_GUARD, OC_V2_CHILD, AG_CHILD, "agent-abc"):
+        for sid in (CC_EMPTY, CX_GUARD, OC_V2_CHILD, AG_CHILD, "agent-abc", PI_SUB, PI_EMPTY):
             self.assertNotIn(sid, ids)
         self.assertEqual(ids[0], CC_MAIN, "newest first")
         all_ids = [s["id"] for s in self.js("--list", "--all", "--limit", "0")]
-        for sid in (CX_GUARD, OC_V2_CHILD, AG_CHILD, "agent-abc", CC_EMPTY):
+        for sid in (CX_GUARD, OC_V2_CHILD, AG_CHILD, "agent-abc", CC_EMPTY, PI_SUB, PI_EMPTY):
             self.assertIn(sid, all_ids)
+        self.assertEqual(all_ids.count(PI_SUB), 1, "subagent-artifacts transcripts are not sessions")
         table = self.md("--list", "--agent", "claude")
         self.assertIn("Cache layer design", table)
 
     def test_latest_per_agent(self):
-        expect = {"claude": CC_MAIN, "codex": CX_NEW, "opencode": OC_V2, "agy": AG_MAIN,
-                  "cc": CC_MAIN, "antigravity": AG_MAIN, "oc": OC_V2}
+        expect = {"claude": CC_MAIN, "codex": CX_NEW, "opencode": OC_V2, "agy": AG_MAIN, "pi": PI_MAIN,
+                  "cc": CC_MAIN, "antigravity": AG_MAIN, "oc": OC_V2, "pi-agent": PI_MAIN}
         for agent, sid in expect.items():
             self.assertEqual(self.js("--agent", agent, "--latest", "--no-raw")["session_id"], sid, agent)
         self.assertEqual(self.js("--no-raw")["session_id"], CC_MAIN, "latest is the default mode")
@@ -521,7 +635,8 @@ class SessionReaderTest(unittest.TestCase):
         self.assertIn("(current)", self.md("--list", "--agent", "claude"))
 
     def test_id_exact_prefix_and_autodetect(self):
-        cases = {CC_MAIN: "claude", CX_NEW: "codex", OC_V1: "opencode", AG_MAIN: "agy", "agent-abc": "claude"}
+        cases = {CC_MAIN: "claude", CX_NEW: "codex", OC_V1: "opencode", AG_MAIN: "agy", "agent-abc": "claude",
+                 PI_MAIN: "pi", PI_SUB: "pi"}
         for q, agent in cases.items():
             doc = self.js("--id", q, "--no-raw")
             self.assertEqual(doc["agent"], agent, q)
@@ -543,7 +658,7 @@ class SessionReaderTest(unittest.TestCase):
         sub = [s["id"] for s in self.js("--list", "--project", str(self.proj / "sub"))]
         self.assertEqual(sub, [CX_LEGACY])
         other = {s["id"] for s in self.js("--list", "--project", str(self.other))}
-        self.assertEqual(other, {CC_OLD, OC_V1, OC_JSON})
+        self.assertEqual(other, {CC_OLD, OC_V1, OC_JSON, PI_FORK})
         old_cwd = os.getcwd()
         try:
             os.chdir(self.proj)
@@ -757,6 +872,94 @@ class SessionReaderTest(unittest.TestCase):
         child = self.js("--id", AG_CHILD, "--no-raw")
         self.assertEqual((child["parent_id"], child["is_subagent"]), (AG_MAIN, True))
 
+    # ------------------------------------------------------------- Pi
+
+    def test_pi_markdown_active_branch(self):
+        out = self.md("--agent", "pi", "--latest")
+        self.assertIn("# Pi Title", out)
+        self.assertIn("- Agent: Pi", out)
+        for s in ("Pi question\n\n[image]", "Let me look.\n\nPi answer.", "/skill:pdf extract report.pdf\n\n! git status",
+                  "Final pi answer.", f"`{self.proj}`"):
+            self.assertIn(s, out)
+        for s in ("PI-SYSTEM-PROMPT", "PI-THINKING", "ls -la", "PI-TOOL-OUT", "ABANDONED-QUESTION", "ABANDONED-ANSWER",
+                  "BRANCH-SUMMARY", "SKILL-BODY", "PI-API-ERROR", "PI-BASH-OUT", "PI-COMPACTION", "PI-CUSTOM-MSG",
+                  "PI-SUB-RESULT"):
+            self.assertNotIn(s, out)
+        heads = [line.split(" ")[2] for line in out.splitlines() if line.startswith("## [")]
+        self.assertEqual(heads, ["User", "Assistant", "User", "Assistant"])
+        self.assertIn("Note: The session branches", out)
+
+    def test_pi_json(self):
+        doc = self.js("--id", PI_MAIN)
+        self.assertEqual((doc["agent_name"], doc["source"]["storage"]), ("Pi", "pi-jsonl"))
+        thinking = self.events(doc, "thinking")
+        self.assertEqual([(t["text"], t.get("encrypted")) for t in thinking], [("PI-THINKING", None), ("", True)])
+        call, = self.events(doc, "tool_call")
+        self.assertEqual((call["name"], call["input"], call["call_id"]), ("bash", {"command": "ls -la"}, "call_1"))
+        res, = self.events(doc, "tool_result")
+        self.assertEqual((res["name"], res["output"], res["is_error"], res["details"]),
+                         ("bash", "PI-TOOL-OUT", False, {"exitCode": 0}))
+        ex, = self.events(doc, "execution")
+        self.assertEqual((ex["command"], ex["output"], ex["exit_code"]), ("git status", "PI-BASH-OUT", 0))
+        subtypes = {e["subtype"]: e for e in self.events(doc, "event")}
+        self.assertEqual(subtypes["error"]["text"], "PI-API-ERROR")
+        self.assertEqual(subtypes["branch_summary"]["text"], "BRANCH-SUMMARY")
+        self.assertEqual(subtypes["compaction"]["text"], "PI-COMPACTION")
+        self.assertEqual(subtypes["label"]["data"], {"targetId": "answer", "label": "checkpoint"})
+        self.assertTrue({"model_change", "thinking_level_change", "custom", "session_name"} <= set(subtypes))
+        system, = [e for e in self.events(doc, "message") if e["role"] == "system"]
+        self.assertIn("PI-SYSTEM-PROMPT", system["text"])
+        self.assertEqual((system["visible"], system["tools_added"]), (False, ["bash"]))
+        custom, = [e for e in self.events(doc, "message") if e.get("custom_type")]
+        self.assertEqual((custom["text"], custom["visible"]), ("PI-CUSTOM-MSG", False))
+        gone = [e for e in doc["events"] if e.get("off_branch")]
+        self.assertEqual([e["text"] for e in gone], ["ABANDONED-QUESTION", "ABANDONED-ANSWER"])
+        self.assertFalse(any(e["visible"] for e in gone))
+        self.assertEqual(len(doc["notes"]), 1)
+        self.assertEqual(doc["raw"][self.events(doc, "tool_call")[0]["raw_index"]]["message"]["role"], "assistant")
+        meta = doc["metadata"]
+        self.assertEqual((meta["models"], meta["name"], meta["thinking_level"], meta["cwd"]),
+                         (["prov/pi-model"], "Pi Title", "high", str(self.proj)))
+        sub, = doc["subagents"]
+        self.assertEqual(sub["id"], PI_SUB)
+        self.assertIn("PI-SUB-RESULT", [e.get("text") for e in sub["events"]])
+        lean = self.js("--id", PI_MAIN, "--no-raw")
+        self.assertNotIn("raw", lean)
+        self.assertNotIn("raw", lean["subagents"][0])
+
+    def test_pi_subagent_fork_and_v1(self):
+        sub = self.js("--id", PI_SUB, "--no-raw")
+        self.assertEqual((sub["parent_id"], sub["is_subagent"], sub["title"]), (PI_MAIN, True, "subagent-run"))
+        self.assertIn("PI-SUB-RESULT", self.md("--id", PI_SUB))
+        fork = self.js("--id", PI_FORK, "--no-raw")
+        self.assertEqual((fork["is_subagent"], fork["parent_id"]), (False, None), "a /fork is a session of its own")
+        self.assertEqual(fork["metadata"]["parent_session"], str(self.pi_main_file))
+        self.assertEqual(fork["title"], "pi fork question")
+        out = self.md("--id", PI_V1)
+        self.assertIn("v1 pi question", out)
+        self.assertIn("v1 pi answer", out)
+        self.assertNotIn("Note:", out)
+
+    def test_pi_session_dirs_and_current(self):
+        self.assertEqual(self.js("--id", PI_CUSTOM, "--no-raw")["project"], str(self.custom_proj),
+                         "sessionDir from settings.json")
+        env_dir = self.tmp / "pi-env-sessions"
+        sid = "01a20000-0000-7000-8000-0000000000ee"
+        write_jsonl(env_dir / f"2026-11-03T08-00-00-000Z_{sid}.jsonl", pi_session(sid, "2026-11-03 08:00:00", self.other, [
+            pi_msg("2026-11-03 08:00:01", "user", "env dir question")]))
+        self.assertEqual(self.cli("--id", sid)[0], 1)
+        os.environ["PI_CODING_AGENT_SESSION_DIR"] = str(env_dir)
+        self.assertIn("env dir question", self.md("--id", sid))
+        os.environ["PI_CODING_AGENT_DIR"] = str(self.tmp / "no-such-agent-dir")
+        ids = {s["id"] for s in self.js("--list", "--agent", "pi")}
+        self.assertEqual(ids, {sid}, "PI_CODING_AGENT_DIR replaces ~/.pi/agent")
+        del os.environ["PI_CODING_AGENT_DIR"], os.environ["PI_CODING_AGENT_SESSION_DIR"]
+        os.environ["PI_SESSION_ID"] = PI_MAIN
+        code, out, err = self.cli("--agent", "pi", "--latest")
+        self.assertEqual(code, 0)
+        self.assertIn("pi fork answer", out)
+        self.assertIn("skipped the current Pi session", err)
+
     # ------------------------------------------------------------- general
 
     def test_output_file(self):
@@ -772,10 +975,11 @@ class SessionReaderTest(unittest.TestCase):
     def test_sources_are_never_modified(self):
         def snapshot():
             return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() + str(p.stat().st_mtime_ns)
-                    for p in self.home.rglob("*") if p.is_file()}
+                    for p in self.tmp.rglob("*") if p.is_file() and "out" not in p.relative_to(self.tmp).parts}
         before = snapshot()
         self.cli("--list", "--all")
-        for sid in (CC_MAIN, "agent-abc", CX_NEW, CX_LEGACY, CX_BARE, OC_V2, OC_V1, OC_JSON, AG_MAIN, AG_ZERO):
+        for sid in (CC_MAIN, "agent-abc", CX_NEW, CX_LEGACY, CX_BARE, OC_V2, OC_V1, OC_JSON, AG_MAIN, AG_ZERO,
+                    PI_MAIN, PI_SUB, PI_FORK, PI_V1, PI_CUSTOM):
             self.cli("--id", sid, "-f", "json")
             self.cli("--id", sid)
         self.assertEqual(snapshot(), before)

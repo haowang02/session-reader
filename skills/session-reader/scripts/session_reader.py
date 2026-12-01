@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read local session history of coding agents: Claude Code, Codex, OpenCode, Antigravity (agy).
+"""Read local session history of coding agents: Claude Code, Codex, OpenCode, Antigravity (agy), Pi.
 
   markdown (default)  visible User / Assistant dialogue only, in chronological order
   json                full session: metadata, a normalized event timeline (messages,
@@ -29,13 +29,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-AGENTS = ("claude", "codex", "opencode", "agy")
-AGENT_NAMES = {"claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "agy": "Antigravity (agy)"}
+AGENTS = ("claude", "codex", "opencode", "agy", "pi")
+AGENT_NAMES = {"claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "agy": "Antigravity (agy)",
+               "pi": "Pi"}
 AGENT_ALIASES = {
     "claude": "claude", "claude-code": "claude", "claudecode": "claude", "cc": "claude",
     "codex": "codex", "openai-codex": "codex",
     "opencode": "opencode", "open-code": "opencode", "oc": "opencode",
     "agy": "agy", "antigravity": "agy", "antigravity-cli": "agy", "ag": "agy",
+    "pi": "pi", "pi-agent": "pi", "piagent": "pi", "pi-coding-agent": "pi",
 }
 # Environment variables that hold the id of the session this script is running inside.
 CURRENT_SESSION_ENV = {
@@ -43,6 +45,7 @@ CURRENT_SESSION_ENV = {
     "codex": ("CODEX_THREAD_ID", "CODEX_SESSION_ID"),
     "opencode": ("OPENCODE_SESSION_ID",),
     "agy": (),
+    "pi": ("PI_SESSION_ID",),
 }
 
 
@@ -1460,10 +1463,283 @@ def load_agy(info: SessionInfo) -> Session:
                    extra={"raw_tables": raw_tables} if raw_tables else {})
 
 
+# --------------------------------------------------------------------------- Pi
+
+_PI_FILE_ID = re.compile(r"^\d{4}-\d{2}-\d{2}T[0-9-]+Z_(.+)\.jsonl$")
+_PI_SKILL = re.compile(r'<skill name="([^"]+)" location="[^"]*">\n.*?\n</skill>(?:\n\n(.+))?', re.S)
+
+
+def pi_agent_dir() -> Path:
+    d = os.environ.get("PI_CODING_AGENT_DIR")
+    return Path(os.path.expanduser(d)) if d else home() / ".pi" / "agent"
+
+
+def pi_session_roots() -> list:
+    """Session directories: PI_CODING_AGENT_SESSION_DIR, the sessionDir setting, and <agent dir>/sessions."""
+    agent = pi_agent_dir()
+    dirs = [os.environ.get("PI_CODING_AGENT_SESSION_DIR") or ""]
+    try:
+        setting = json.loads((agent / "settings.json").read_text(encoding="utf-8")).get("sessionDir")
+    except (OSError, ValueError, AttributeError):
+        setting = None
+    # a relative sessionDir is relative to wherever pi was started, which is unknown here
+    if isinstance(setting, str) and os.path.isabs(os.path.expanduser(setting)):
+        dirs.append(setting)
+    dirs.append(str(agent / "sessions"))
+    out, seen = [], set()
+    for d in dirs:
+        p = Path(os.path.expanduser(d)) if d else None
+        if p and p.is_dir() and os.path.realpath(p) not in seen:
+            seen.add(os.path.realpath(p))
+            out.append(p)
+    return out
+
+
+def _pi_files(include_children: bool):
+    """(file, parent file) pairs.
+
+    Pi lists <root>/*.jsonl (custom session dir) and <root>/--<cwd>--/*.jsonl (default layout). Extensions
+    such as pi-subagents keep child sessions in a directory named after the parent file
+    (<stem>/<run>/run-0/session.jsonl); other nested .jsonl files (e.g. subagent-artifacts transcripts in
+    JSON-mode format) are not sessions of their own.
+    """
+    for root in pi_session_roots():
+        tops = list(root.glob("*.jsonl"))
+        for d in root.iterdir():
+            if d.is_dir() and d.name.startswith("--") and d.name.endswith("--"):
+                tops.extend(d.glob("*.jsonl"))
+        for f in sorted(tops):
+            yield f, None
+            sub = f.with_suffix("")
+            if include_children and sub.is_dir():
+                for c in sorted(sub.rglob("*.jsonl")):
+                    yield c, f
+
+
+def _pi_header(path) -> dict:
+    try:
+        with open(path, "rb") as f:
+            for line in f:
+                if line.strip():
+                    r = json.loads(line)
+                    return r if isinstance(r, dict) and r.get("type") == "session" else {}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _pi_file_id(path) -> str | None:
+    m = _PI_FILE_ID.match(Path(path).name)
+    return m.group(1) if m else _pi_header(path).get("id")
+
+
+def _pi_text(content, sep: str = "\n\n") -> str:
+    if isinstance(content, str):
+        return content
+    parts = []
+    for b in content or []:
+        if isinstance(b, dict):
+            if b.get("type") == "text":
+                parts.append(b.get("text") or "")
+            elif b.get("type") == "image":
+                parts.append("[image]")
+    return sep.join(p for p in parts if p)
+
+
+def pi_user_text(content) -> str:
+    """User text as typed: a /skill:name command is stored expanded to the skill's full instructions."""
+    text = _pi_text(content)
+    m = _PI_SKILL.fullmatch(text)
+    if m:
+        return f"/skill:{m.group(1)} {(m.group(2) or '').strip()}".strip()
+    return text
+
+
+def _pi_info(f: Path, parent_file: Path | None) -> SessionInfo | None:
+    st = f.stat()
+    recs, complete = _head_tail_records(f, st.st_size)
+    if not recs or recs[0].get("type") != "session" or not isinstance(recs[0].get("id"), str):
+        return None
+    hdr = recs[0]
+    name, first_prompt, has_msgs, last = None, "", False, None
+    for r in recs[1:]:
+        if r.get("type") == "session_info":
+            name = str(r.get("name") or "").strip() or None  # the latest one wins, including a clear
+            continue
+        m = r.get("message") if r.get("type") == "message" and isinstance(r.get("message"), dict) else {}
+        if m.get("role") in ("user", "assistant"):
+            has_msgs = True
+            t = to_epoch(r.get("timestamp")) or to_epoch(m.get("timestamp"))
+            if t:
+                last = max(last or t, t)
+            if not first_prompt and m.get("role") == "user":
+                first_prompt = pi_user_text(m.get("content"))
+    parent = None
+    if parent_file is not None:
+        ps = hdr.get("parentSession")
+        parent = (_pi_file_id(ps) if isinstance(ps, str) and os.path.exists(ps) else None) or _pi_file_id(parent_file)
+    cwd = hdr.get("cwd") if isinstance(hdr.get("cwd"), str) else ""
+    return SessionInfo("pi", hdr["id"], str(f), title=short(name or first_prompt), projects=[cwd] if cwd else [],
+                       created=to_epoch(hdr.get("timestamp")), updated=last or st.st_mtime, parent_id=parent,
+                       is_child=parent_file is not None, empty=complete and not has_msgs)
+
+
+def discover_pi(want, include_children: bool) -> list:
+    out, seen = [], set()
+    for f, parent in _pi_files(include_children):
+        sid = _pi_file_id(f)
+        if not sid or not want(sid):
+            continue
+        info = _pi_info(f, parent)
+        if info and (info.id, info.path) not in seen:
+            seen.add((info.id, info.path))
+            out.append(info)
+    return out
+
+
+def pi_active_ids(entries: list) -> set | None:
+    """Ids on the active branch: the path from the last entry (pi's leaf) back to the root.
+
+    None means every entry is active (version-1 sessions are linear and have no ids).
+    """
+    if not entries or "id" not in entries[-1]:
+        return None
+    by_id = {e.get("id"): e for e in entries}
+    ids, cur = set(), entries[-1]
+    while cur is not None and cur.get("id") not in ids:
+        ids.add(cur.get("id"))
+        cur = by_id.get(cur.get("parentId"))
+    return ids
+
+
+def _pi_message_events(m: dict, ts, i, tool_names: dict) -> list:
+    role, content = m.get("role"), m.get("content")
+    if role == "user":
+        text = pi_user_text(content)
+        return [ev("message", ts, i, role="user", text=text, visible=bool(text.strip()))]
+    if role == "assistant":
+        out = []
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content or []
+        for b in blocks:
+            if not isinstance(b, dict):
+                continue
+            bt = b.get("type")
+            if bt == "text":
+                out.append(ev("message", ts, i, role="assistant", text=b.get("text") or "", visible=True,
+                              model=m.get("model")))
+            elif bt == "thinking":
+                text = b.get("thinking") or ""
+                hidden = not text and (b.get("redacted") or b.get("thinkingSignature"))
+                out.append(ev("thinking", ts, i, role="assistant", text=text, encrypted=True if hidden else None))
+            elif bt == "toolCall":
+                tool_names[b.get("id")] = b.get("name")
+                out.append(ev("tool_call", ts, i, role="assistant", name=b.get("name"), call_id=b.get("id"),
+                              input=b.get("arguments")))
+            else:
+                out.append(ev("event", ts, i, subtype=f"assistant_{bt}", data=b))
+        if m.get("stopReason") in ("error", "aborted"):
+            out.append(ev("event", ts, i, subtype=m["stopReason"], text=m.get("errorMessage")))
+        return out
+    if role == "toolResult":
+        cid = m.get("toolCallId")
+        return [ev("tool_result", ts, i, role="tool", call_id=cid, name=m.get("toolName") or tool_names.get(cid),
+                   output=_pi_text(content, "\n"), is_error=m.get("isError"), details=m.get("details"))]
+    if role == "bashExecution":  # a "!cmd" the user ran; "!!cmd" keeps it out of the model context
+        cmd = m.get("command") or ""
+        return [ev("message", ts, i, role="user", text=("!! " if m.get("excludeFromContext") else "! ") + cmd,
+                   visible=bool(cmd.strip())),
+                ev("execution", ts, i, name="user_shell", command=cmd, exit_code=m.get("exitCode"),
+                   output=m.get("output"), status="cancelled" if m.get("cancelled") else None,
+                   truncated=m.get("truncated") or None, full_output_path=m.get("fullOutputPath"))]
+    if role == "system":  # prompt sections and tool declarations; later ones patch earlier ones
+        sections = m.get("sections") if isinstance(m.get("sections"), dict) else {}
+        text = "\n\n".join(t for t in [_pi_text(content)] + list(sections.values()) if isinstance(t, str) and t)
+        names = lambda k: [t.get("name") for t in m.get(k) or [] if isinstance(t, dict)] or None  # noqa: E731
+        return [ev("message", ts, i, role="system", text=text, visible=False, sections=list(sections) or None,
+                   tools_added=names("toolsAdded"), tools_removed=names("toolsRemoved"))]
+    if role in ("custom", "hookMessage"):  # extension-injected context
+        return [ev("message", ts, i, role="user", text=_pi_text(content), visible=False,
+                   custom_type=m.get("customType"))]
+    if role in ("branchSummary", "compactionSummary"):
+        return [ev("event", ts, i, subtype="branch_summary" if role == "branchSummary" else "compaction",
+                   text=m.get("summary"))]
+    return [ev("event", ts, i, subtype=f"message_{role}", data=m)]
+
+
+def pi_events(raw: list):
+    entries = [r for r in raw if isinstance(r, dict) and "_unparsed" not in r and r.get("type") != "session"]
+    active = pi_active_ids(entries)
+    events, meta, tool_names, models, off = [], {}, {}, [], 0
+    for i, r in enumerate(raw):
+        if not isinstance(r, dict) or "_unparsed" in r:
+            continue
+        t, ts = r.get("type"), r.get("timestamp")
+        if t == "session":
+            for k, mk in (("version", "version"), ("cwd", "cwd"), ("parentSession", "parent_session")):
+                if r.get(k) is not None:
+                    meta.setdefault(mk, r[k])
+            continue
+        if t == "message":
+            m = r.get("message") if isinstance(r.get("message"), dict) else {}
+            new = _pi_message_events(m, ts, i, tool_names)
+            if m.get("role") == "assistant" and m.get("model"):
+                model = f"{m['provider']}/{m['model']}" if m.get("provider") else m["model"]
+                if model not in models:
+                    models.append(model)
+        elif t == "custom_message":
+            new = [ev("message", ts, i, role="user", text=_pi_text(r.get("content")), visible=False,
+                      custom_type=r.get("customType"))]
+        elif t in ("compaction", "branch_summary"):
+            data = {k: v for k, v in r.items() if k not in ("type", "id", "parentId", "timestamp", "summary")}
+            new = [ev("event", ts, i, subtype=t, text=r.get("summary"), data=data or None)]
+        elif t == "session_info":
+            meta["name"] = str(r.get("name") or "").strip() or None
+            new = [ev("event", ts, i, subtype="session_name", text=r.get("name"))]
+        else:  # model_change, thinking_level_change, label, context_edit, usage, custom, ...
+            data = {k: v for k, v in r.items() if k not in ("type", "id", "parentId", "timestamp")}
+            new = [ev("event", ts, i, subtype=str(t), data=data or None)]
+            if t == "thinking_level_change":
+                meta["thinking_level"] = r.get("thinkingLevel")
+        inactive = active is not None and r.get("id") not in active
+        off += inactive
+        for e in new:
+            if r.get("id"):
+                e["entry_id"] = r["id"]
+            if inactive:
+                e["off_branch"] = True
+                if "visible" in e:
+                    e["visible"] = False
+        events.extend(new)
+    meta["models"] = models
+    if active is not None:
+        meta["leaf_id"] = entries[-1].get("id")
+    notes = [f"The session branches (/tree): {off} entries are on inactive branches. Markdown shows the active "
+             "branch only; JSON marks the other entries with off_branch: true."] if off else []
+    return events, meta, notes
+
+
+def load_pi(info: SessionInfo) -> Session:
+    raw = read_jsonl(info.path)
+    events, meta, notes = pi_events(raw)
+    subagents = []
+    sub_dir = Path(info.path).with_suffix("")
+    if not info.is_child and sub_dir.is_dir():
+        for f in sorted(sub_dir.rglob("*.jsonl")):
+            sraw = read_jsonl(f)
+            if not sraw or not isinstance(sraw[0], dict) or sraw[0].get("type") != "session":
+                continue
+            sevents, smeta, _ = pi_events(sraw)
+            subagents.append({"id": sraw[0].get("id"), "path": str(f), "meta": smeta, "events": sevents, "raw": sraw})
+    if meta.get("name"):
+        info.title = meta["name"]
+    return Session(info, "pi-jsonl", meta, events, raw, notes=notes, extra={"subagents": subagents} if subagents else {})
+
+
 # --------------------------------------------------------------------------- locating sessions
 
-DISCOVER = {"claude": discover_claude, "codex": discover_codex, "opencode": discover_opencode, "agy": discover_agy}
-LOAD = {"claude": load_claude, "codex": load_codex, "opencode": load_opencode, "agy": load_agy}
+DISCOVER = {"claude": discover_claude, "codex": discover_codex, "opencode": discover_opencode, "agy": discover_agy,
+            "pi": discover_pi}
+LOAD = {"claude": load_claude, "codex": load_codex, "opencode": load_opencode, "agy": load_agy, "pi": load_pi}
 
 
 def normalize_agent(name: str) -> str:
@@ -1725,8 +2001,9 @@ EPILOG = """examples:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="session_reader.py", epilog=EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Read local sessions of Claude Code, Codex, OpenCode and Antigravity (agy). Read-only.")
-    p.add_argument("--agent", "-a", help="claude | codex | opencode | agy (aliases: claude-code, cc, oc, antigravity)")
+        description="Read local sessions of Claude Code, Codex, OpenCode, Antigravity (agy) and Pi. Read-only.")
+    p.add_argument("--agent", "-a",
+                   help="claude | codex | opencode | agy | pi (aliases: claude-code, cc, oc, antigravity, pi-agent)")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--id", help="session id or unique id prefix; agent is auto-detected unless --agent is given")
     mode.add_argument("--latest", action="store_true", help="most recently active matching session (the default)")

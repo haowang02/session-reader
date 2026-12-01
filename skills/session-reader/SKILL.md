@@ -1,9 +1,9 @@
 ---
 name: session-reader
 description: >-
-  Reads, lists and exports local session history (chat transcripts) of Claude Code, Codex, OpenCode and
-  Antigravity (agy). Use when the user refers to a previous, last or recent session or conversation with one of
-  these agents, gives a session ID, or wants to review, summarize, compare, audit, debug or continue earlier
+  Reads, lists and exports local session history (chat transcripts) of Claude Code, Codex, OpenCode,
+  Antigravity (agy) and Pi. Use when the user refers to a previous, last or recent session or conversation with
+  one of these agents, gives a session ID, or wants to review, summarize, compare, audit, debug or continue earlier
   agent work, including the commands, tool calls, reasoning or failures of a past session.
 license: MIT
 ---
@@ -44,7 +44,7 @@ python3 scripts/session_reader.py --list --project .          # candidate sessio
 
 Filters:
 
-- `--agent claude|codex|opencode|agy`
+- `--agent claude|codex|opencode|agy|pi`
 - `--project PATH`
 - `--since` / `--until` take `today`, `yesterday`, `3d`, `12h` or `2026-11-17`. `--since yesterday --until
   yesterday` means sessions active yesterday.
@@ -94,4 +94,6 @@ from each.
 - Markdown turns are headed `## [n] User · <time>` and `## [n] Assistant · <time>`. Cite them as `[n]`.
 - For long sessions, write to a file with `-o` and read it in parts. `grep -n '^## \[' <file>` lists the turns.
 - `Note:` lines in the Markdown header, or `notes` in JSON, mean the export is partial. Tell the user.
+- A Pi session can branch (`/tree`). Markdown shows only the active branch; in JSON, events from the other
+  branches have `off_branch: true`.
 - Sessions can contain secrets, so quote only what you need.
