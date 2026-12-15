@@ -28,7 +28,8 @@ _spec.loader.exec_module(sr)
 
 ENV_KEYS = ("HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_DATA_HOME", "CLAUDE_CODE_SESSION_ID",
             "CODEX_THREAD_ID", "CODEX_SESSION_ID", "OPENCODE_SESSION_ID", "PI_SESSION_ID", "PI_CODING_AGENT_DIR",
-            "PI_CODING_AGENT_SESSION_DIR")
+            "PI_CODING_AGENT_SESSION_DIR", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_DATA_DIR",
+            "CODEX_SQLITE_HOME", "OPENCODE_DATA_DIR")
 
 CC_MAIN = "11111111-1111-4111-8111-111111111111"
 CC_OLD = "22222222-2222-4222-8222-222222222222"
@@ -422,7 +423,8 @@ def build_agy(home: Path, proj: Path):
                     (31, pb((2, "AGY-TOOL-ERROR"))), (140, pb((2, pb((1, ""))))))),
         (15, 3, pb((1, 15), (4, 3), meta("2026-11-18 08:00:04"), (20, pb((1, "AGY answer"), (8, "AGY answer"), (6, "b"))))),
         (17, 3, pb((1, 17), (4, 3), meta("2026-11-18 08:00:05"), (24, pb((3, pb((1, "AGY-ERROR"), (2, "INVALID_ARGUMENT"))))))),
-        (101, 3, pb((1, 101), (4, 3), meta("2026-11-18 08:00:06"), (114, pb((1, "AGY-SYSTEM-MSG"), (4, pb((3, "system"))))))),
+        (101, 3, pb((1, 101), (4, 3), meta("2026-11-18 08:00:06"),
+                    (114, pb((1, "AGY-SYSTEM-MSG"), (3, "fork_notice"), (4, pb((3, "system"))))))),
         (999, 3, pb((1, 999), (4, 3), meta("2026-11-18 08:00:07"), (200, pb((1, "FUTURE-STEP"))))),
     ])
     conv(AG_CHILD, [(14, 3, pb((1, 14), meta("2026-11-18 08:30:00"), (19, pb((2, "child prompt")))))])
@@ -727,7 +729,162 @@ class SessionReaderTest(unittest.TestCase):
         self.assertIn("SUB-RESULT", out)
         self.assertIn(f"Parent session: `{CC_MAIN}`", out)
 
+    def test_claude_background_origin_and_lineage(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["CLAUDE_CONFIG_DIR"] = d
+            links = [{"id": CC_MAIN, "type": "session", "via": "fork"}]
+            notification = "<task-notification>finished</task-notification>"
+            write_jsonl(Path(d) / "projects/proj/fork.jsonl", [
+                {"type": "derived-from", "sessions": links},
+                {"type": "user", "origin": {"kind": "task-notification"}, "message": {"content": notification}},
+                {"type": "user", "origin": {"kind": "human"}, "message": {"content": "The actual question"}},
+                {"type": "user", "origin": {"kind": "human"}, "message": {"content": notification}},
+            ])
+            doc = self.js("--agent", "claude", "--latest", "--no-raw")
+            self.assertEqual(doc["title"], "The actual question")
+            self.assertEqual(doc["metadata"]["derived_from"], links)
+            self.assertEqual([e["visible"] for e in doc["events"]], [False, True, True])
+            self.assertEqual(self.md("--id", "fork").count(notification), 1)
+
     # ------------------------------------------------------------- Codex
+
+    @staticmethod
+    def codex_page(root, sid, ordinal, messages, *, page=None, base=None, **extra):
+        name = sid + ("_" + page if page else "")
+        path = root / "sessions" / f"rollout-2026-12-01T10-{ordinal:02}-00-{name}.jsonl"
+        records = [{"type": "session_meta", "ordinal": ordinal, "payload": {
+            "id": sid, "history_mode": "paginated", "history_base": base, "cli_version": "0.177.4", **extra}}]
+        for n, (role, text) in enumerate(messages, ordinal + 1):
+            records.append({"type": "response_item", "ordinal": n, "payload": {"type": "message", "role": role,
+                            "content": [{"type": "input_text" if role == "user" else "output_text", "text": text}]}})
+        write_jsonl(path, records)
+        return path
+
+    def test_codex_paged_fork_uses_bounded_history_and_logical_ids(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["CODEX_HOME"] = d
+            root = Path(d)
+            first = self.codex_page(root, CX_NEW, 0, [("user", "first 多字节"), ("assistant", "early answer")])
+            boundary = first.stat().st_size
+            with first.open("ab") as f:
+                f.write(b'{"ordinal":3,"type":"event_msg","payload":{"type":"user_message","message":"stale"}}\n')
+            second = self.codex_page(root, CX_NEW, 3, [("user", "on page two"), ("assistant", "parent only")],
+                                     page=CX_ZST, base={"thread_id": CX_NEW, "end_byte_offset": boundary})
+            self.codex_page(root, CX_LEGACY, 5, [("assistant", "side reply")], forked_from_id=CX_NEW,
+                            attached_thread=True, base={"thread_id": CX_ZST, "end_ordinal_exclusive": 5})
+            self.codex_page(root, CX_BARE, 2, [("assistant", "grandchild")], forked_from_id=CX_LEGACY,
+                            base={"thread_id": CX_NEW, "end_ordinal_exclusive": 2})
+            listing = self.js("--list", "--agent", "codex")
+            self.assertCountEqual([r["id"] for r in listing], [CX_NEW, CX_LEGACY, CX_BARE])
+            self.assertEqual(self.cli("--id", CX_ZST)[0], 1)
+            self.assertEqual(self.js("--id", CX_NEW)["source"]["path"], str(second))
+            doc = self.js("--id", CX_LEGACY)
+            self.assertEqual(doc["notes"], [])
+            self.assertEqual(doc["metadata"]["id"], CX_LEGACY)
+            self.assertEqual(doc["metadata"]["forked_from_id"], CX_NEW)
+            self.assertTrue(doc["metadata"]["attached_thread"])
+            self.assertFalse(doc["is_subagent"])
+            self.assertEqual([e["text"] for e in doc["events"]],
+                             ["first 多字节", "early answer", "on page two", "side reply"])
+            self.assertEqual([bool(e.get("inherited")) for e in doc["events"]], [True, True, True, False])
+            for e in doc["events"]:
+                self.assertEqual(doc["raw"][e["raw_index"]]["payload"]["content"][0]["text"], e["text"])
+            self.assertNotIn("parent only", json.dumps(doc))
+            self.assertNotIn("stale", json.dumps(doc))
+            md = self.md("--agent", "codex", "--id", CX_LEGACY)
+            self.assertLess(md.index("on page two"), md.index("This branch starts here."))
+            self.assertLess(md.index("This branch starts here."), md.index("side reply"))
+            self.assertEqual([e["text"] for e in self.js("--id", CX_BARE)["events"]], ["first 多字节", "grandchild"])
+
+    def test_codex_incomplete_or_invalid_history_keeps_latest_page(self):
+        for base in ({"thread_id": CX_ZST, "end_ordinal_exclusive": 3},
+                     {"thread_id": CX_BARE, "end_ordinal_exclusive": 3},
+                     {"thread_id": CX_NEW, "end_byte_offset": 10**6},
+                     {"thread_id": CX_NEW}, {"thread_id": CX_NEW, "end_byte_offset": -1},
+                     {"thread_id": CX_LEGACY, "end_ordinal_exclusive": 3}):
+            with self.subTest(base=base), tempfile.TemporaryDirectory() as d:
+                os.environ["CODEX_HOME"] = d
+                self.codex_page(Path(d), CX_NEW, 0, [("user", "do not inherit")])
+                self.codex_page(Path(d), CX_LEGACY, 0, [("user", "unrelated")])
+                self.codex_page(Path(d), CX_NEW, 3, [("user", "still here")], page=CX_ZST, base=base)
+                doc = self.js("--agent", "codex", "--id", CX_NEW)
+                self.assertTrue(doc["notes"])
+                self.assertEqual([e["text"] for e in doc["events"]], ["still here"])
+
+    def test_codex_compressed_parent_and_zero_boundary(self):
+        if not self.zstd_ok:
+            self.skipTest("no zstd support")
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["CODEX_HOME"] = d
+            f = self.codex_page(Path(d), CX_NEW, 0, [("user", "parent"), ("assistant", "later")])
+            data = f.read_bytes()
+            f.with_suffix(".jsonl.zst").write_bytes(_zstd_compress(data))
+            f.unlink()
+            self.codex_page(Path(d), CX_LEGACY, 2, [("assistant", "fork")], forked_from_id=CX_NEW,
+                            base={"thread_id": CX_NEW, "end_byte_offset": len(data), "end_ordinal_exclusive": 2})
+            self.codex_page(Path(d), CX_BARE, 0, [("user", "clean")], forked_from_id=CX_NEW,
+                            base={"thread_id": CX_NEW, "end_ordinal_exclusive": 0})
+            self.assertEqual([e["text"] for e in self.js("--id", CX_LEGACY)["events"]], ["parent", "fork"])
+            doc = self.js("--id", CX_BARE)
+            self.assertEqual(doc["notes"], [])
+            self.assertEqual([e["text"] for e in doc["events"]], ["clean"])
+
+    def test_codex_ordinal_complete_before_partial_tail(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["CODEX_HOME"] = d
+            f = self.codex_page(Path(d), CX_NEW, 0, [("user", "included"), ("assistant", "later")])
+            data = f.read_bytes()
+            cut = len(data.rsplit(b"\n", 2)[0]) + 1 + 7
+            if self.zstd_ok:
+                f.with_suffix(".jsonl.zst").write_bytes(_zstd_compress(data))
+                f.unlink()
+            self.codex_page(Path(d), CX_LEGACY, 2, [("user", "branch")], forked_from_id=CX_NEW,
+                            base={"thread_id": CX_NEW, "end_byte_offset": cut, "end_ordinal_exclusive": 2})
+            doc = self.js("--id", CX_LEGACY)
+            self.assertFalse(doc["notes"])
+            self.assertEqual([e["text"] for e in doc["events"]], ["included", "branch"])
+            self.assertEqual(len(doc["raw"]), 4)
+            self.assertNotIn("later", json.dumps(doc))
+            self.assertNotIn("_unparsed", json.dumps(doc))
+
+    def test_codex_context_and_partial_ui(self):
+        context = "# AGENTS.md instructions\n<INSTRUCTIONS>ctx</INSTRUCTIONS>\n<environment_context>x</environment_context>"
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["CODEX_HOME"] = d
+            path = self.codex_page(Path(d), CX_NEW, 0, [("user", context), ("user", context + "\nquestion"),
+                                                       ("user", "<skill>unfinished"), ("user", context)])
+            raw = sr.read_jsonl(path)
+            payload = raw[-1]["payload"]
+            payload["content"].insert(0, {"type": "input_text", "text": "project instructions without tags"})
+            payload["internal_chat_message_metadata_passthrough"] = {
+                "content_item_kinds": ["agents_md.instructions", "user.text"]}
+            raw.extend({"type": "event_msg", "payload": {"type": "item_completed", "item": item}} for item in [
+                {"type": "AgentMessage", "text": "answer", "questions": [{"title": "Sure?"}]},
+                {"type": "Extension", "kind": "web.search", "query": "test"}])
+            write_jsonl(path, raw)
+            doc = self.js("--id", CX_NEW, "--no-raw")
+            self.assertEqual([e["text"] for e in doc["events"] if e.get("visible")],
+                             ["question", "<skill>unfinished", context, "answer"])
+            self.assertEqual(self.events(doc, "execution")[0]["name"], "web.search")
+            self.assertEqual(self.events(doc, "message")[-1]["questions"][0]["title"], "Sure?")
+
+    def test_codex_sqlite_home_and_recency(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["CODEX_HOME"] = d
+            os.environ["CODEX_SQLITE_HOME"] = "db"
+            root = Path(d)
+            self.codex_page(root, CX_NEW, 0, [("user", "old conversation")])
+            self.codex_page(root, CX_LEGACY, 0, [("user", "recent conversation")])
+            self.codex_page(root, CX_GUARD, 0, [("user", "child")], thread_source="subagent")
+            (root / "db").mkdir()
+            with contextlib.closing(sqlite3.connect(root / "db/state_6.sqlite")) as db:
+                db.execute("create table threads (id text, recency_at_ms integer, title text, first_user_message text)")
+                db.executemany("insert into threads values (?,?,?,?)", [(CX_NEW, 1794000000000, "Old", "a"),
+                                                                         (CX_LEGACY, 1795000000000, "Recent", "b"*4000)])
+                db.commit()
+            self.assertEqual([r["title"] for r in self.js("--list", "--agent", "codex")], ["Recent", "Old"])
+            thread = self.js("--latest", "--agent", "codex")["metadata"]["thread"]
+            self.assertEqual((thread["title"], thread["first_user_message"]), ("Recent", "b"*4000))
 
     def test_codex_current_format(self):
         out = self.md("--id", CX_NEW)
@@ -793,6 +950,37 @@ class SessionReaderTest(unittest.TestCase):
 
     # ------------------------------------------------------------- OpenCode
 
+    def test_opencode_split_parts_override_inline_and_shell_commands(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["OPENCODE_DATA_DIR"] = d
+            db = Path(d) / "opencode.db"
+            shutil.copyfile(self.home / ".local/share/opencode/opencode.db", db)
+            with contextlib.closing(sqlite3.connect(db)) as con:
+                con.execute("update session_v2 set version='2.5.1' where id=?", (OC_V2,))
+                for ordinal, kind, cid, part in [
+                    (2, "text", None, {"text": "new answer"}),
+                    (1, "tool", "split-call", {"name": "shell", "state": {"status": "completed",
+                       "input": {"command": "echo split"}, "content": [{"type": "text", "text": "split"}]}}),
+                    (0, "reasoning", None, {"text": "new reasoning"}),
+                ]:
+                    con.execute("insert into session_part values ('m2',?,?,?,?,0,0,?)",
+                                (OC_V2, ordinal, kind, cid, json.dumps(part)))
+                con.execute("insert into session_message values ('m7',?,'shell',6,0,0,?)", (OC_V2, json.dumps({
+                    "command": "false", "shellID": "cmd-1", "status": "exited", "exit": 1, "output": {"output": "oops"}})))
+                con.commit()
+            doc = self.js("--agent", "opencode", "--latest", "--no-raw")
+            self.assertEqual([e["type"] for e in doc["events"][1:5]],
+                             ["thinking", "tool_call", "tool_result", "message"])
+            self.assertEqual(self.events(doc, "tool_call")[0]["call_id"], "split-call")
+            self.assertEqual(self.events(doc, "tool_result")[0]["output"], "split")
+            ex, = self.events(doc, "execution")
+            self.assertEqual((ex["command"], ex["output"], ex["exit_code"], ex["is_error"]), ("false", "oops", 1, True))
+            md = self.md("--id", OC_V2)
+            self.assertIn("new answer", md)
+            self.assertIn("! false", md)
+            self.assertNotIn("Use CREATE INDEX.", md)
+            self.assertNotIn("oops", md)
+
     def test_opencode_v2(self):
         out = self.md("--id", OC_V2)
         self.assertIn("# OC v2 chat", out)
@@ -836,6 +1024,56 @@ class SessionReaderTest(unittest.TestCase):
 
     # ------------------------------------------------------------- Antigravity
 
+    def test_agy_current_session(self):
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = AG_MAIN
+        self.assertEqual(self.js("--agent", "agy", "--latest")["session_id"], AG_ZERO)
+        self.assertIn("(current)", self.md("--list", "--agent", "agy"))
+        self.assertEqual(self.js("--agent", "agy", "--include-current")["session_id"], AG_MAIN)
+        self.assertEqual(self.js("--id", AG_MAIN)["session_id"], AG_MAIN)
+
+    def test_agy_side_question_and_separate_step_columns(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["ANTIGRAVITY_DATA_DIR"] = d
+            root = Path(d)
+            build_agy(root, self.proj)
+            root = root / ".gemini/antigravity-cli"
+            os.environ["ANTIGRAVITY_DATA_DIR"] = str(root)
+            with contextlib.closing(sqlite3.connect(root / "conversation_summaries.db")) as db:
+                db.execute("create table conversation_parents (conversation_id text, parent_id text)")
+                db.execute("insert into conversation_parents values (?,?)", (AG_ZERO, AG_MAIN))
+                db.execute("delete from conversation_summaries where conversation_id=?", (AG_CHILD,))
+                db.commit()
+            with contextlib.closing(sqlite3.connect(root / "conversations" / f"{AG_CHILD}.db")) as db:
+                db.execute("update trajectory_metadata_blob set data=?", (pb((5, AG_MAIN)),))
+                db.commit()
+            with contextlib.closing(sqlite3.connect(root / "conversations" / f"{AG_ZERO}.db")) as db:
+                db.execute("update trajectory_meta set trajectory_type=22")
+                db.commit()
+            with contextlib.closing(sqlite3.connect(root / "conversations" / f"{AG_MAIN}.db")) as db:
+                db.execute("create table parent_references (idx integer, data blob)")
+                db.executemany("insert into parent_references values (?,?)",
+                               [(0, pb((2, 0), (6, "parent"))), (1, pb((2, 2), (6, AG_MAIN)))])
+                prompt = pb((2, "short"), (3, pb((1, "short"))), (3, pb((1, "continued"))),
+                            (9, pb((1, "text/plain"), (4, "readme.txt"))))
+                db.execute("update steps set step_payload=? where idx=0", (pb((19, prompt)),))
+                md = pb((1, pb_time("2026-12-01 12:00:00")), (4, pb((1, "call_1"))))
+                db.execute("update steps set step_payload=?, metadata=?, error_details=?, status=7 where idx=2",
+                           (pb((140, pb((2, pb((3, "other output")))))), md, pb((2, "failed"))))
+                db.commit()
+            self.assertNotIn(AG_CHILD, [r["id"] for r in self.js("--agent", "agy", "--list")])
+            side = self.js("--agent", "agy", "--id", AG_ZERO)
+            self.assertTrue(side["metadata"]["side_question"])
+            self.assertEqual(side["metadata"]["forked_from_id"], AG_MAIN)
+            self.assertFalse(side["is_subagent"])
+            doc = self.js("--agent", "agy", "--id", AG_MAIN, "--no-raw")
+            self.assertEqual(doc["metadata"]["forked_from_id"], "parent")
+            self.assertEqual([e["raw_index"] for e in doc["events"] if e.get("inherited")], [0])
+            self.assertEqual(doc["events"][0]["text"], "short\ncontinued\n\n[attachment: readme.txt]")
+            result = self.events(doc, "tool_result")[0]
+            self.assertEqual((result["call_id"], result["name"], result["output"], result["error"], result["is_error"]),
+                             ("call_1", "run_command", "other output", "failed", True))
+            self.assertIn("2026-12-01", result["timestamp"])
+
     def test_agy_markdown(self):
         out = self.md("--agent", "agy", "--latest")
         self.assertIn("# AGY Title", out)
@@ -857,13 +1095,15 @@ class SessionReaderTest(unittest.TestCase):
         subtypes = {e["subtype"]: e for e in self.events(doc, "event")}
         self.assertEqual(subtypes["error"]["text"], "AGY-ERROR")
         self.assertEqual(subtypes["system_message"]["text"], "AGY-SYSTEM-MSG")
+        self.assertEqual(subtypes["system_message"]["notice_kind"], "fork_notice")
         self.assertEqual(subtypes["step_999"]["data"], {"200": {"1": "FUTURE-STEP"}})
         self.assertEqual(len(doc["raw"]), 8)
         self.assertEqual(doc["raw"][0]["step_type_name"], "user_input")
         self.assertEqual(doc["raw"][1]["step_payload"]["20"]["3"], "AGY-THINKING")
         self.assertEqual(doc["metadata"]["summary"]["title"], "AGY Title")
         self.assertIn("gen_metadata", doc["raw_tables"])
-        self.assertNotIn("raw_tables", self.js("--id", AG_MAIN, "--no-raw"))
+        lean = self.js("--id", AG_MAIN, "--no-raw")
+        self.assertEqual(lean, {k: v for k, v in doc.items() if k not in ("raw", "raw_tables")})
 
     def test_agy_go_zero_time_and_child(self):
         doc = self.js("--id", AG_ZERO, "--no-raw")
@@ -873,6 +1113,20 @@ class SessionReaderTest(unittest.TestCase):
         self.assertEqual((child["parent_id"], child["is_subagent"]), (AG_MAIN, True))
 
     # ------------------------------------------------------------- Pi
+
+    def test_pi_shell_only_session_and_output_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["PI_CODING_AGENT_DIR"] = d
+            write_jsonl(Path(d) / "sessions/only-shell.jsonl", pi_session(PI_MAIN, "2026-12-01 10:00:00", self.proj, [
+                pi_msg("2026-12-01 10:00:01", "bashExecution", command="ls", excludeFromContext=True,
+                       truncated=True, fullOutputError="disk full", output="partial"),
+                {"type": "usage", "timestamp": iso("2026-12-01 10:01:00"), "kind": "extension",
+                 "usage": {"input": 12, "output": 3}},
+            ]))
+            doc = self.js("--agent", "pi", "--latest", "--no-raw")
+            self.assertEqual(doc["title"], "!! ls")
+            self.assertEqual(self.events(doc, "execution")[0]["full_output_error"], "disk full")
+            self.assertEqual(self.events(doc, "event")[0]["data"]["usage"]["input"], 12)
 
     def test_pi_markdown_active_branch(self):
         out = self.md("--agent", "pi", "--latest")

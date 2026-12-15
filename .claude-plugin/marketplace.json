@@ -7,14 +7,14 @@
   },
   "metadata": {
     "description": "Session Reader skill for coding agents",
-    "version": "1.1.0"
+    "version": "1.2.0"
   },
   "plugins": [
     {
       "name": "session-reader",
       "source": "./",
-      "description": "Reads, lists and exports local session history of Claude Code, Codex, OpenCode, Antigravity (agy) and Pi: visible dialogue as Markdown, or the full record (thinking, tool calls, results) as JSON.",
-      "version": "1.1.0",
+      "description": "Reads, lists, and exports local session history from Claude Code, Codex, OpenCode, Antigravity (agy), and Pi as visible Markdown dialogue or full JSON records with thinking, tool calls, and results.",
+      "version": "1.2.0",
       "category": "productivity",
       "homepage": "https://github.com/haowang02/session-reader"
     }
